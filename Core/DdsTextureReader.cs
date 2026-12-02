@@ -36,29 +36,36 @@ public sealed record DdsTextureInfo(int Width, int Height, int Depth, int Dimens
 public static class DdsTextureReader
 {
     public const int MaxFileBytes = 256 * 1024 * 1024;
+    internal const int MaxHeaderBytes = 148;
     private const int MaxSlices = 2048;
 
     public static DdsTextureInfo Inspect(byte[] data)
     {
-        try { return InspectCore(data); }
+        ArgumentNullException.ThrowIfNull(data);
+        return Inspect(data, data.Length);
+    }
+
+    internal static DdsTextureInfo Inspect(ReadOnlySpan<byte> header, int fileLength)
+    {
+        try { return InspectCore(header, fileLength); }
         catch (OverflowException e) { throw new InvalidDataException("DDS dimensions or subresource sizes overflow the supported limits.", e); }
     }
 
-    private static DdsTextureInfo InspectCore(byte[] data)
+    private static DdsTextureInfo InspectCore(ReadOnlySpan<byte> header, int fileLength)
     {
-        ArgumentNullException.ThrowIfNull(data);
-        if (data.Length < 128 || data.Length > MaxFileBytes || !data.AsSpan(0, 4).SequenceEqual("DDS "u8) || U32(data, 4) != 124 || U32(data, 76) != 32)
+        if (fileLength is < 128 or > MaxFileBytes || header.Length < 128 ||
+            !header[..4].SequenceEqual("DDS "u8) || U32(header, 4) != 124 || U32(header, 76) != 32)
             throw new InvalidDataException("Invalid, truncated or oversized DDS header.");
-        int width = Dimension(U32(data, 16)), height = Dimension(U32(data, 12));
-        int mips = checked((int)U32(data, 28)); if (mips == 0) mips = 1;
-        uint flags = U32(data, 80), fourCC = U32(data, 84), caps2 = U32(data, 112);
+        int width = Dimension(U32(header, 16)), height = Dimension(U32(header, 12));
+        int mips = checked((int)U32(header, 28)); if (mips == 0) mips = 1;
+        uint flags = U32(header, 80), fourCC = U32(header, 84), caps2 = U32(header, 112);
         bool dx10 = (flags & 4) != 0 && fourCC == 0x30315844;
         int format, array = 1, slices = 1, depth = 1, dimension = 1, resourceDimension = 3, alphaMode = 0, start = 128;
         if (dx10)
         {
-            if (data.Length < 148) throw new InvalidDataException("Truncated DDS DX10 extension.");
-            format = checked((int)U32(data, 128)); resourceDimension = checked((int)U32(data, 132));
-            uint misc = U32(data, 136); array = checked((int)U32(data, 140)); alphaMode = (int)(U32(data, 144) & 7);
+            if (fileLength < MaxHeaderBytes || header.Length < MaxHeaderBytes) throw new InvalidDataException("Truncated DDS DX10 extension.");
+            format = checked((int)U32(header, 128)); resourceDimension = checked((int)U32(header, 132));
+            uint misc = U32(header, 136); array = checked((int)U32(header, 140)); alphaMode = (int)(U32(header, 144) & 7);
             if (array < 1 || array > MaxSlices || alphaMode > 4) throw new InvalidDataException("Invalid DDS array or alpha mode.");
             if (resourceDimension == 2)
             {
@@ -74,17 +81,17 @@ public static class DdsTextureReader
             else if (resourceDimension == 4)
             {
                 if (array != 1 || (misc & 4) != 0) throw new InvalidDataException("DDS volume cannot be an array or cube.");
-                dimension = 3; depth = Dimension(U32(data, 24)); slices = depth;
+                dimension = 3; depth = Dimension(U32(header, 24)); slices = depth;
             }
             else throw new NotSupportedException("Unsupported DDS resource dimension.");
-            start = 148;
+            start = MaxHeaderBytes;
         }
         else
         {
-            (format, alphaMode) = LegacyFormat(data, flags, fourCC);
+            (format, alphaMode) = LegacyFormat(header, flags, fourCC);
             bool volume = (caps2 & 0x200000) != 0, cube = (caps2 & 0x200) != 0;
             if (volume && cube) throw new InvalidDataException("DDS cannot be both a cube and a volume.");
-            if (volume) { dimension = 3; resourceDimension = 4; depth = Dimension(U32(data, 24)); slices = depth; }
+            if (volume) { dimension = 3; resourceDimension = 4; depth = Dimension(U32(header, 24)); slices = depth; }
             else if (cube)
             {
                 if ((caps2 & 0xFC00) != 0xFC00 || width != height) throw new NotSupportedException("Incomplete or nonsquare legacy cube maps are not supported.");
@@ -101,12 +108,12 @@ public static class DdsTextureReader
             int w = Math.Max(1, width >> mip), h = Math.Max(1, height >> mip), d = dimension == 3 ? Math.Max(1, depth >> mip) : 1;
             int row = checked(((w + px - 1) / px) * eb), plane = checked(row * ((h + px - 1) / px));
             long size = checked((long)plane * d);
-            if (size > MaxFileBytes || offset > data.Length - size) throw new InvalidDataException("DDS mip/slice data is truncated or exceeds the output limit.");
+            if (size > MaxFileBytes || offset > fileLength - size) throw new InvalidDataException("DDS mip/slice data is truncated or exceeds the output limit.");
             subresources.Add(new(slice, mip, w, h, d, (int)offset, (int)size, row, plane)); offset += size;
         }
-        if (offset != data.Length) throw new InvalidDataException("DDS has trailing bytes or inconsistent declared mip/slice data.");
+        if (offset != fileLength) throw new InvalidDataException("DDS has trailing bytes or inconsistent declared mip/slice data.");
         return new(width, height, depth, dimension, resourceDimension, array, slices, mips, format,
-            RageTextureDecoder.GetTextureFormatName(format), start, data.Length - start, dx10, alphaMode, subresources);
+            RageTextureDecoder.GetTextureFormatName(format), start, fileLength - start, dx10, alphaMode, subresources);
     }
 
     public static RageTexturePixels DecodeTexturePixels(byte[] data, int slice = 0)
@@ -139,7 +146,7 @@ public static class DdsTextureReader
         var item = info.Subresources[checked(slice * info.Mips + mip)]; return data.AsSpan(item.Offset, item.Size);
     }
 
-    private static (int Format, int Alpha) LegacyFormat(byte[] data, uint flags, uint fourCC)
+    private static (int Format, int Alpha) LegacyFormat(ReadOnlySpan<byte> data, uint flags, uint fourCC)
     {
         if ((flags & 4) != 0)
             return fourCC switch

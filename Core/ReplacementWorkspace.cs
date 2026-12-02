@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.ObjectModel;
 using System.Security.Cryptography;
@@ -24,6 +25,7 @@ public sealed class ReplacementWorkspace
 {
     public const long MaxAssetBytes = 512L * 1024 * 1024;
     private const int MaxEntries = 10000, MaxManifestBytes = 16 * 1024 * 1024;
+    private const int FileBlockBytes = 64 * 1024;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly uint[] CrcTable = CreateCrcTable();
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, MaxDepth = 32 };
@@ -209,11 +211,26 @@ public sealed class ReplacementWorkspace
             string.IsNullOrEmpty(record.Format) || record.Format.Length > 32 || record.Format.Any(char.IsControl)) throw Invalid("Invalid replacement asset metadata.");
         string path = ManagedPath(record.AssetFile);
         EnsureNoReparse(path);
-        using var asset = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
-        if (asset.Length != record.Length || !string.Equals(Hex(SHA256.HashData(asset)), record.Sha256, StringComparison.OrdinalIgnoreCase))
+        using var asset = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
+        if (asset.Length != record.Length || !string.Equals(HashAsset(asset), record.Sha256, StringComparison.OrdinalIgnoreCase))
             throw Invalid("A staged asset is missing, changed or does not match its SHA-256.");
         string actual = ValidateAsset(path, Path.GetExtension(record.AssetFile), record.Target.Kind);
         if (!string.Equals(actual, record.Format, StringComparison.Ordinal)) throw Invalid("The staged asset's format does not match the project.");
+    }
+
+    private static string HashAsset(FileStream asset)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(FileBlockBytes);
+        try
+        {
+            Span<byte> block = buffer.AsSpan(0, FileBlockBytes);
+            int count;
+            while ((count = asset.Read(block)) != 0)
+                digest.AppendData(block[..count]);
+            return Hex(digest.GetHashAndReset());
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     private string ManagedPath(string leaf)
@@ -275,10 +292,18 @@ public sealed class ReplacementWorkspace
     private static SourceIdentity Fingerprint(string path)
     {
         path = Path.GetFullPath(path); EnsureNoReparse(path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.RandomAccess);
-        if (stream.Length <= 0) throw Invalid("The source archive is empty.");
-        byte[] header = new byte[(int)Math.Min(65536, stream.Length)]; stream.ReadExactly(header);
-        return new(path, stream.Length, File.GetLastWriteTimeUtc(path).Ticks, Hex(SHA256.HashData(header)));
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.RandomAccess);
+        long length = stream.Length;
+        if (length <= 0) throw Invalid("The source archive is empty.");
+        int headerLength = (int)Math.Min(FileBlockBytes, length);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(headerLength);
+        try
+        {
+            Span<byte> header = buffer.AsSpan(0, headerLength);
+            stream.ReadExactly(header);
+            return new(path, length, File.GetLastWriteTimeUtc(path).Ticks, Hex(SHA256.HashData(header)));
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
     private static long? TextureVirtualSize(string path)
     {
@@ -308,9 +333,10 @@ public sealed class ReplacementWorkspace
 
     private static string ValidateAsset(string path, string extension, string kind)
     {
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.RandomAccess);
-        if (file.Length is <= 0 or > MaxAssetBytes) throw Invalid("Invalid replacement asset length.");
         extension = extension.ToLowerInvariant();
+        int bufferSize = kind == "texture" && extension == ".dds" ? 1 : FileBlockBytes;
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.RandomAccess);
+        if (file.Length is <= 0 or > MaxAssetBytes) throw Invalid("Invalid replacement asset length.");
         if (kind == "binary") return "Opaque binary";
         if (kind == "model")
         {
@@ -321,8 +347,7 @@ public sealed class ReplacementWorkspace
         if (kind == "text")
         {
             if (file.Length > 32 * 1024 * 1024) throw Invalid("Text replacements exceed the 32 MiB limit.");
-            file.Dispose();
-            try { _ = StrictUtf8.GetString(File.ReadAllBytes(path)); } catch (DecoderFallbackException ex) { throw new InvalidDataException("The text replacement is not valid UTF-8.", ex); }
+            ValidateUtf8(file);
             return "UTF-8 text";
         }
         if (kind == "audio") { if (extension != ".wav") throw Invalid("Audio replacements require a standard .wav file."); ValidateWave(file); return "WAV"; }
@@ -334,6 +359,23 @@ public sealed class ReplacementWorkspace
             throw Invalid("Texture replacements require .dds, .png, .jpg or .jpeg files.");
         }
         throw Invalid("Unsupported replacement kind.");
+    }
+
+    private static void ValidateUtf8(FileStream file)
+    {
+        const int BufferSize = 4096;
+        Span<byte> bytes = stackalloc byte[BufferSize];
+        // A four-byte sequence completed at the start of this block can emit two UTF-16 code units.
+        Span<char> characters = stackalloc char[BufferSize + 1];
+        var decoder = StrictUtf8.GetDecoder();
+        try
+        {
+            int count;
+            while ((count = file.Read(bytes)) != 0)
+                decoder.GetChars(bytes[..count], characters, flush: false);
+            decoder.GetChars(ReadOnlySpan<byte>.Empty, characters, flush: true);
+        }
+        catch (DecoderFallbackException ex) { throw new InvalidDataException("The text replacement is not valid UTF-8.", ex); }
     }
 
     private static void ValidateWave(FileStream file)
@@ -374,10 +416,13 @@ public sealed class ReplacementWorkspace
 
     private static void ValidateDds(FileStream file)
     {
-        if (file.Length > DdsTextureReader.MaxFileBytes) throw Invalid("The DDS exceeds its validated import limit.");
+        long length = file.Length;
+        if (length > DdsTextureReader.MaxFileBytes) throw Invalid("The DDS exceeds its validated import limit.");
         file.Position = 0;
-        byte[] data = new byte[(int)file.Length]; file.ReadExactly(data);
-        _ = DdsTextureReader.Inspect(data);
+        Span<byte> header = stackalloc byte[DdsTextureReader.MaxHeaderBytes];
+        header = header[..(int)Math.Min(header.Length, length)];
+        file.ReadExactly(header);
+        _ = DdsTextureReader.Inspect(header, (int)length);
     }
 
     private static void ValidatePng(FileStream file)
